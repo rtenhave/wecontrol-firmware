@@ -1,0 +1,738 @@
+# wecontrol: OpenTherm gateway for a Weheat Flint on an ESP32-C6
+substitutions:
+  rs485_rx_pin: GPIO17
+  rs485_baud_rate: "19200"
+
+esphome:
+  name: wecontrol-v2
+  friendly_name: wecontrol-v2
+  includes:
+    - weheat_rs485.h
+      
+  on_boot:
+    priority: 600
+    then:
+      - output.turn_on: status_led_green
+      - output.turn_off: status_led_red
+
+esp32:
+  variant: esp32c6
+  flash_size: 4MB          # fine for boards with 4 MB or more
+  framework:
+    type: esp-idf
+
+logger:
+  level: VERBOSE             # not VERBOSE in normal use
+  baud_rate: 0             # no serial logging; logs over WiFi keep working
+
+api:
+  encryption:
+    key: <XXXXXXXXXXXXXXXXXXXX>
+
+ota:
+  - platform: esphome
+
+wifi:
+  power_save_mode: none
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: wecontrol-v2 Hotspot
+    password: <XXXXXXXXXXXXXXXXXXXX>
+
+captive_portal:
+
+external_components:
+  - source: github://rtenhave/ESPHome-OpenTherm-Gateway@ch-setpoint-limit
+    components: [ opentherm ]
+    refresh: 0s
+
+# Limit adjustable from Home Assistant, remembered across reboots
+number:
+  - platform: template
+    id: flow_limit
+    name: "Max aanvoertemperatuur"
+    icon: mdi:thermometer-chevron-down
+    unit_of_measurement: "°C"
+    min_value: 10
+    max_value: 40
+    step: 0.1
+    initial_value: 28
+    optimistic: true
+    restore_value: true
+    mode: box
+
+  # Handmatige aanvoertemperatuur (alleen actief als de switch aan staat)
+  - platform: template
+    id: manual_flow_setpoint
+    name: "Handmatig aanvoersetpoint"
+    icon: mdi:thermometer-water
+    unit_of_measurement: "°C"
+    min_value: 10
+    max_value: 40
+    step: 0.1
+    initial_value: 28
+    optimistic: true
+    restore_value: true
+    mode: box
+
+switch:
+  - platform: template
+    id: manual_flow
+    name: "Handmatige aanvoertemperatuur"
+    icon: mdi:hand-back-right
+    optimistic: true
+    restore_mode: ALWAYS_OFF   # na een herstart altijd terug naar de thermostaat
+
+opentherm:
+  id: opentherm_gateway
+  driver: rmt                  # default on ESP32; bitbang needs the Arduino framework
+  in_pin: 4                    # Master shield IN  (from the Flint)
+  out_pin: 3                   # Master shield OUT (to the Flint)
+  slave_in_pin: 6              # Slave shield IN   (from the thermostat)
+  slave_out_pin: 5             # Slave shield OUT  (to the thermostat)
+
+  ch_setpoint_limit:
+    max_temperature: 40          # fallback while flow_limit has no value yet
+    number_id: flow_limit
+    limit_max_ch_setpoint: true  # also lower thermostat writes of Data-ID 57
+    mask_from_thermostat: false  # true = thermostat sees its own value in the ACK
+    thermostat_setpoint:
+      name: "Thermostaat gevraagde aanvoertemperatuur"
+    active:
+      name: "Aanvoerbegrenzing actief"
+
+  manual_setpoint:
+    switch_id: manual_flow
+    number_id: manual_flow_setpoint
+    force_ch_enable: true        # gateway vraagt zelf verwarming aan
+#    timeout: 12h                # optioneel: daarna automatisch uit
+
+  resend_after_silence: true
+  
+  silent_responses:
+    name: "Flint stil"
+  missed_responses:
+    name: "Flint geen antwoord"
+  rejected_frames:
+    name: "OpenTherm geweigerde frames"
+  dropped_frames:
+    name: "OpenTherm verloren frames"
+
+  heating_target_temperature:
+    name: "Aanvoer setpoint naar Flint"
+  boiler_temperature:
+    name: "Aanvoertemperatuur"
+  return_temperature:
+    name: "Retourtemperatuur"
+
+  ch_active:
+    name: "Verwarming actief"
+  fault:
+    name: "Storing"
+
+  room_temperature:
+    name: "Thermostaat gemeten temperatuur"
+  room_setpoint:
+    name: "Thermostaat doeltemperatuur"
+
+  # Beide samen als thermostaatkaart in HA (alleen-lezen)
+  room_climate:
+    name: "Thermostaat"
+
+output:
+  - platform: gpio
+    pin:
+      number: GPIO0
+      inverted: false
+    id: status_led_red
+  - platform: gpio
+    pin:
+      number: GPIO7
+      inverted: false
+    id: status_led_green
+
+
+# =====================================================================
+#  Weheat Flint – passieve RS485-monitor voor Home Assistant
+#
+#  Luistert alleen mee op de bus tussen binnen- en buitenunit.
+#  Er is GEEN tx_pin geconfigureerd: de ESP verstuurt nooit iets.
+#
+#  Benodigd naast dit bestand (in dezelfde ESPHome-configmap):
+#    - weheat_rs485.h
+#    - secrets.yaml met wifi_ssid, wifi_password en api_key
+# =====================================================================
+uart:
+  id: rs485_uart
+  rx_pin: ${rs485_rx_pin}     # alleen RX: luister-modus
+  baud_rate: ${rs485_baud_rate}
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 2048
+
+# ---------------------------------------------------------------------
+#  Parser: leest de UART elke 100 ms uit en publiceert de waardes
+# ---------------------------------------------------------------------
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          using weheat::Key;
+          using weheat::TextKey;
+          auto pub_text = [](text_sensor::TextSensor *t, const std::string &s) {
+            if (t->state != s) t->publish_state(s);
+          };
+          weheat::parser().poll(
+            id(rs485_uart),
+            [&](Key k, float v) {
+              switch (k) {
+                // ---- buitenunit (0x2A) ----
+                case Key::STATE: {
+                  id(state_code).publish_state(v);
+                  int s = (int) v;
+                  std::string txt = s == 0 ? "Uit" : s == 10 ? "Verwarmen (CV)"
+                                  : s == 12 ? "Tapwater" : "Onbekend (" + std::to_string(s) + ")";
+                  pub_text(id(state_text), txt);
+                  id(heating_active).publish_state(s == 10);
+                  id(dhw_active).publish_state(s == 12);
+                  break;
+                }
+                case Key::CV_DEMAND:      id(cv_demand).publish_state(v > 0.5f); break;
+                case Key::AUX_PUMP_PWM:
+                  id(aux_pump_pwm).publish_state(v);
+                  id(aux_pump_running).publish_state(v < 90.0f);
+                  break;
+                case Key::DHW_PUMP_PWM:
+                  id(dhw_pump_pwm).publish_state(v);
+                  id(dhw_pump_running).publish_state(v < 90.0f);
+                  break;
+                case Key::OUTSIDE_TEMP:   id(outside_temp).publish_state(v); break;
+                case Key::WATER_INLET:    id(water_inlet).publish_state(v); break;
+                case Key::WATER_OUTLET:   id(water_outlet).publish_state(v); break;
+                case Key::TARGET_LIMIT:   id(target_limit).publish_state(v); break;
+                case Key::LIMIT_15:       id(limit_15).publish_state(v); break;
+                case Key::POWER_X256:     id(power_x256).publish_state(v); break;
+                case Key::SETPOINT:       id(water_target).publish_state(v); break;
+                case Key::OUTPUT_POWER:   id(output_power).publish_state(v); break;
+                case Key::INPUT_POWER:    id(input_power).publish_state(v); break;
+                case Key::COP:            id(cop).publish_state(v); break;
+                case Key::DELTA_T:        id(delta_t).publish_state(v); break;
+                // ---- binnenunit (0x32) ----
+                case Key::CH_INLET:       id(ch_inlet).publish_state(v); break;
+                case Key::DHW_TOP:        id(dhw_top).publish_state(v); break;
+                case Key::DHW_BOTTOM:     id(dhw_bottom).publish_state(v); break;
+                case Key::SUPPLY_BEFORE_VALVE: id(supply_before_valve).publish_state(v); break;
+                case Key::INDOOR_UNKNOWN_9:    id(indoor_unknown_9).publish_state(v); break;
+                case Key::AUX_PUMP_FB:    id(aux_pump_fb).publish_state(v); break;
+                case Key::DHW_PUMP_FB:    id(dhw_pump_fb).publish_state(v); break;
+                case Key::CV_DEMAND_MODE: id(cv_demand_mode).publish_state(v); break;
+                case Key::INDOOR_SETPOINT: break;  // gelijk aan water target
+                case Key::ROOM_SETPOINT:  id(room_setpoint).publish_state(v); break;
+                case Key::ROOM_TEMP:      id(room_temp).publish_state(v); break;
+                case Key::BOARD_TEMP:     id(board_temp).publish_state(v); break;
+                case Key::V24:            id(v24).publish_state(v); break;
+                case Key::V5:             id(v5).publish_state(v); break;
+                case Key::V33A:           id(v33a).publish_state(v); break;
+                case Key::V33B:           id(v33b).publish_state(v); break;
+                // ---- overig ----
+                case Key::CYCLE_COUNTER:  id(cycle_counter).publish_state(v); break;
+                case Key::PARAM_1005:     id(param_1005).publish_state(v); break;
+                case Key::PARAM_3001:     id(param_3001).publish_state(v); break;
+              }
+            },
+            [&](TextKey k, const std::string &s) {
+              switch (k) {
+                case TextKey::VERSION:     pub_text(id(indoor_version), s); break;
+                case TextKey::SERIAL_1001: pub_text(id(serial_1001), s); break;
+                case TextKey::CODE_1002:   pub_text(id(code_1002), s); break;
+                case TextKey::SERIAL_1003: pub_text(id(serial_1003), s); break;
+                case TextKey::CODE_1004:   pub_text(id(code_1004), s); break;
+              }
+            });
+
+  # Busdiagnose: frames per minuut, CRC-fouten en verbindingsstatus
+  - interval: 10s
+    then:
+      - lambda: |-
+          static uint32_t last_ok = 0;
+          auto &p = weheat::parser();
+          id(bus_ok).publish_state(p.frames_ok != last_ok);
+          last_ok = p.frames_ok;
+          id(frames_ok).publish_state(p.frames_ok);
+          id(crc_errors).publish_state(p.crc_errors);
+
+# ---------------------------------------------------------------------
+#  Sensoren
+# ---------------------------------------------------------------------
+sensor:
+  - platform: wifi_signal
+    name: "WiFi RSSI"
+    update_interval: 30s
+# ---- Temperaturen ----
+  - platform: template
+    id: outside_temp
+    name: "Buitentemperatuur"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: water_outlet
+    name: "Water outlet (aanvoer)"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: water_inlet
+    name: "Water inlet (retour)"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: delta_t
+    name: "Delta T aanvoer-retour"
+    update_interval: never
+    unit_of_measurement: "K"
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: ch_inlet
+    name: "Central heating inlet (CV-tak)"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: supply_before_valve
+    name: "Aanvoer voor driewegklep"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: dhw_top
+    name: "Tapwater boven"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: dhw_bottom
+    name: "Tapwater onder"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters: [throttle_average: 30s]
+
+  - platform: template
+    id: water_target
+    name: "Water target (CV-setpoint)"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.1
+
+  - platform: template
+    id: target_limit
+    name: "Doel- of grenstemperatuur (11.14)"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.1
+
+  - platform: template
+    id: room_setpoint
+    name: "Kamer-setpoint"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.05
+
+  - platform: template
+    id: room_temp
+    name: "Kamertemperatuur"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.05
+
+  # ---- Vermogen en COP ----
+  - platform: template
+    id: input_power
+    name: "Input power"
+    update_interval: never
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [throttle_average: 10s]
+
+  - platform: template
+    id: output_power
+    name: "Output power"
+    update_interval: never
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters: [throttle_average: 10s]
+
+  - platform: template
+    id: cop
+    name: "COP"
+    update_interval: never
+    state_class: measurement
+    accuracy_decimals: 2
+    filters: [throttle: 10s]
+
+  # Energietellers, lokaal berekend uit het vermogen (geschikt voor het
+  # Energy-dashboard). Ze beginnen bij nul en komen dus niet overeen met
+  # de kWh-tellers uit de Weheat-cloud.
+  - platform: integration
+    id: input_energy
+    name: "Input energy"
+    sensor: input_power
+    time_unit: h
+    integration_method: trapezoid
+    restore: true
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    filters: [multiply: 0.001]
+
+  - platform: integration
+    id: output_energy
+    name: "Output energy"
+    sensor: output_power
+    time_unit: h
+    integration_method: trapezoid
+    restore: true
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    filters: [multiply: 0.001]
+
+  # ---- Pompen ----
+  - platform: template
+    id: aux_pump_pwm
+    name: "Auxiliary pump PWM"
+    update_interval: never
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: dhw_pump_pwm
+    name: "Tapwaterpomp PWM"
+    update_interval: never
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: aux_pump_fb
+    name: "Auxiliary pump terugkoppeling"
+    update_interval: never
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: dhw_pump_fb
+    name: "Tapwaterpomp terugkoppeling"
+    update_interval: never
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  # ---- Status ----
+  - platform: template
+    id: state_code
+    name: "Bedrijfstoestand (code)"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.5
+
+  - platform: template
+    id: cv_demand_mode
+    name: "CV-vraag modus (14.1)"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.5
+
+  # ---- Binnenunit-elektronica ----
+  - platform: template
+    id: board_temp
+    name: "Binnenunit printtemperatuur"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: v24
+    name: "Binnenunit 24 V"
+    update_interval: never
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: v5
+    name: "Binnenunit 5 V"
+    update_interval: never
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: v33a
+    name: "Binnenunit 3,3 V (A)"
+    update_interval: never
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: v33b
+    name: "Binnenunit 3,3 V (B)"
+    update_interval: never
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    filters: [throttle_average: 60s]
+
+  # ---- Onbekende velden (standaard uit, handig voor verder onderzoek) ----
+  - platform: template
+    id: indoor_unknown_9
+    name: "Onbekend 0x32 veld 9"
+    update_interval: never
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    disabled_by_default: true
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: power_x256
+    name: "Onbekend 0x2A 11.7 (2,56 x Pout)"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+    filters: [throttle_average: 60s]
+
+  - platform: template
+    id: limit_15
+    name: "Onbekend 0x2A 11.15"
+    update_interval: never
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    disabled_by_default: true
+    filters:
+      - or:
+          - throttle: 300s
+          - delta: 0.1
+
+  - platform: template
+    id: param_1005
+    name: "Parameter 1005"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+
+  - platform: template
+    id: param_3001
+    name: "Parameter 3001 (laatst geschreven)"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+
+  # ---- Busdiagnose ----
+  - platform: template
+    id: frames_ok
+    name: "RS485 frames OK"
+    update_interval: never
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+
+  - platform: template
+    id: crc_errors
+    name: "RS485 CRC-fouten"
+    update_interval: never
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+
+  - platform: template
+    id: cycle_counter
+    name: "Buscyclus-teller"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+    filters: [throttle: 60s]
+  
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
+
+# ---------------------------------------------------------------------
+#  Binaire sensoren
+# ---------------------------------------------------------------------
+binary_sensor:
+  - platform: template
+    id: heating_active
+    name: "Verwarmen (CV) actief"
+    device_class: heat
+
+  - platform: template
+    id: dhw_active
+    name: "Tapwaterbereiding actief"
+    device_class: heat
+
+  - platform: template
+    id: cv_demand
+    name: "CV-vraag"
+
+  - platform: template
+    id: aux_pump_running
+    name: "Auxiliary water pump"
+    device_class: running
+
+  - platform: template
+    id: dhw_pump_running
+    name: "Tapwaterpomp of -klep"
+    device_class: running
+
+  - platform: template
+    id: bus_ok
+    name: "RS485 bus"
+    device_class: connectivity
+    entity_category: diagnostic
+
+# ---------------------------------------------------------------------
+#  Tekstsensoren
+# ---------------------------------------------------------------------
+text_sensor:
+  - platform: template
+    id: state_text
+    name: "Bedrijfstoestand"
+    update_interval: never
+
+  - platform: template
+    id: indoor_version
+    name: "Binnenunit firmware"
+    update_interval: never
+    entity_category: diagnostic
+
+  - platform: template
+    id: serial_1001
+    name: "Serienummer 1001"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+
+  - platform: template
+    id: code_1002
+    name: "Code 1002"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+
+  - platform: template
+    id: serial_1003
+    name: "Serienummer 1003"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+
+  - platform: template
+    id: code_1004
+    name: "Code 1004"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+
+button:
+  - platform: restart
+    name: "Herstarten"
+    entity_category: config
